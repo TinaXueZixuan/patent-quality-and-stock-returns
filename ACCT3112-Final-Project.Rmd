@@ -1,0 +1,1532 @@
+---
+title: "ACCT3112 Final Project v1.0"
+author: "Tang Jingcheng, Chen Tse Kin, Xue Zixuan"
+date: "2026-11-26"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message=FALSE, warning=FALSE)
+```
+
+```{r message=FALSE, warning=FALSE}
+library(tidyverse)
+library(dbplyr)
+library(lubridate)
+library(DBI)
+library(RPostgres)
+library(dplyr)
+library(knitr)
+library(corrr)
+library(kableExtra)
+library(ggplot2)
+library(patchwork)
+library(lmtest) 
+library(sandwich)
+library(modelsummary)
+library(car)
+library(broom)
+```
+
+
+```{r, eval= FALSE, echo = FALSE}
+wrds <- dbConnect(
+  Postgres(),
+  host = 'wrds-pgdata.wharton.upenn.edu',
+  port = 9737,
+  sslmode = 'require',
+  dbname = 'wrds',
+  user = Sys.getenv("WRDS_USER"), 
+  password = Sys.getenv("WRDS_PASSWORD") 
+)
+```
+
+```{r, echo = FALSE}
+company_names <- company_names <- read.csv("data/company_names(1).csv")
+ff_monthly <- read.csv("data/ff_monthly(1).csv")
+```
+```{r, echo = FALSE}
+write.csv(ff_monthly, "ff_monthly.csv", row.names = FALSE)
+```
+
+
+```{r, echo = FALSE}
+firm_year_merged <- readRDS("data/firm_year_merged(1)(1).rds")
+marketcap <- readRDS("data/gvkey_mcap_2010_2020(3).rds")
+```
+
+```{r, echo = FALSE}
+firm_year_merged <- firm_year_merged %>%
+  arrange(gvkey, cal_year) %>%
+  group_by(gvkey) %>%
+  mutate(
+    future_ret = lead(annual_ret, order_by = cal_year)
+  ) %>%
+  ungroup()
+
+firm_year_merged_clean <- firm_year_merged %>%
+  filter(patent_quantity > 0) %>% 
+  mutate(Patent_Quality = total_forward_cites / patent_quantity)
+
+data_final <- firm_year_merged_clean %>%
+  left_join(
+    marketcap %>% select(gvkey, cal_year, mcap), 
+    by = c("gvkey", "cal_year")
+  )
+
+company_names <- company_names %>%
+  mutate(gvkey = as.character(gvkey))
+
+data_final <- data_final %>%
+  left_join(company_names, by = "gvkey") %>%
+  select(gvkey, conm, everything())
+```
+
+
+```{r, echo = FALSE}
+portfolio <- data_final %>%
+  filter(
+    !is.na(future_ret),
+    !is.na(Patent_Quality),
+    !is.na(mcap)
+  ) %>% 
+  group_by(cal_year) %>%
+  mutate(Q5_Qual = ntile(Patent_Quality, 5)) %>%
+  ungroup()
+
+portfolio_returns <- portfolio %>%
+  group_by(cal_year, Q5_Qual) %>%
+  summarise(
+    EW_Ret = mean(future_ret, na.rm = TRUE),
+    VW_Ret = sum(future_ret * mcap, na.rm = TRUE) / sum(mcap, na.rm = TRUE),
+    .groups = 'drop'
+  )
+```
+
+```{r, echo = FALSE}
+hml_returns <- portfolio_returns %>%
+  filter(Q5_Qual %in% c(1, 5)) %>%
+  pivot_wider(
+    names_from = Q5_Qual,
+    values_from = c(EW_Ret, VW_Ret)
+  ) %>%
+  mutate(
+    HML_EW = `EW_Ret_5` - `EW_Ret_1`,
+    HML_VW = `VW_Ret_5` - `VW_Ret_1`,
+    return_year = cal_year + 1
+  ) %>%
+  select(cal_year, return_year, HML_EW, HML_VW)
+```
+
+
+```{r, echo = FALSE}
+ff_annual <- ff_monthly %>%
+  filter(year >= 2012, year <= 2020) %>%
+  group_by(year) %>%
+  summarise(
+    Mkt_RF = prod(1 + mktrf) - 1,
+    SMB = prod(1 + smb) - 1,
+    HML = prod(1 + hml) - 1,
+    RF = prod(1 + rf) - 1,
+    .groups = "drop"
+  ) %>%
+  rename(return_year = year)
+```
+
+```{r, echo = FALSE}
+reg_data <- hml_returns %>%
+  inner_join(ff_annual, by = "return_year") %>%
+  mutate(
+    HML_EW_Excess = HML_EW - RF,
+    HML_VW_Excess = HML_VW - RF
+  )
+```
+
+# Introduction
+
+Corporate innovation is one of the most important factor of long-term growth and enterprise value. Among different aspect of innovation, patents are the one of the most widely used. However, patents are heterogeneous, a large number of patents does not necessarily means high innovation quality. Patent quantity captures the intensity of innovation activities of a corporation, while patent quality reflects the economic and technological impact of the invention. Quality is usually measured by metrics such as forward citations, originality.
+
+This difference in quantity and quality matters for asset pricing. Patent quantity is more easy to observe and it is widely used by investors and analysts, whereas patent quality is more difficult to evaluate because of information asymmetry, and also due to the technological complexity. As a result, the market may misprice firms with high quality patents. Since investors rely heavily on patent quantity, firms with high quality patents may earn higher future stock returns than expected. This possibility is consistent with the idea of innovation mispricing, in which the market's assessment of innovation quality is incomplete or delayed.
+
+We also examine the difference across industries. Patent counts, citation patterns vary significantly across sectors. A patent in a pharmaceutical company could carry different information content from a patent in a traditional manufacturing company. Some of the patents are far more important. Therefore, comparing the predictive ability of patent quantity and patent quality requires an industry-level analysis rather than a conclusion based solely on the pooled sample.
+
+This report examines the effects of corporate innovation on stock returns. First, we analyze whether patent quantity and patent quality predict future stock returns, and which factor has stronger predictive power. Second, we investigate whether a high-quality patent portfolio generates significant risk-adjusted abnormal returns, and whether the evidence is consistent with innovation mispricing. Finally, we examine whether the predictive power of patent quantity and patent quality differs across industries, and provide implications for investors, managers, and traders.
+
+# Research Questions
+
+The main research question of this report is: **Patent Quality versus Patent Quantity: Which Better Predicts Future Stock Returns?** To answer this question, we separate it into four sub-questions, each corresponding to a specific empirical analysis.
+
+## RQ1: Patent Quantity and Future Stock Returns
+
+Do firms with more patents earn higher future stock returns? This question establishes the baseline predictive ability of the quantity dimension of innovation. We test whether patent quantity is positively associated with future stock returns after controlling for other firm characteristics, using a full-sample baseline regression.
+
+**RQ1: Do firms with more patents earn higher future stock returns?**
+
+**H1: Patent quantity is positively associated with future stock returns, after controlling for other firm characteristics.**
+
+## RQ2: Patent Quality versus Patent Quantity
+
+Does patent quality predict future stock returns better than patent quantity? This question directly addresses the main research question. We include patent quantity and patent quality in the same regression, and compare their standardized coefficients, incremental explanatory power, and stability across specifications (Sections 7.2–7.3).
+
+**RQ2: Does patent quality predict future stock returns beyond patent quantity, and is it the stronger predictor?**
+
+**H2: Patent quality has incremental predictive power beyond patent quantity and is a stronger predictor of future stock returns.**
+
+## RQ3: Innovation Mispricing
+
+Do high-quality patents predict positive risk-adjusted abnormal returns after patent information becomes publicly available? We construct High-minus-Low portfolios sorted by patent quality and test whether they generate positive $\alpha$ under CAPM and Fama-French factor models (Section 5). A significant $\alpha$ is consistent with market underreaction to innovation quality, but it cannot alone prove market inefficiency (Section 9).
+
+**RQ3: Do high-quality patents predict positive risk-adjusted abnormal returns after patent information becomes publicly available?**
+
+**H3: Firms with high-quality patents earn positive future risk-adjusted abnormal returns relative to firms with low-quality patents.**
+
+## RQ4: Industry Heterogeneity
+
+Does the relationship between patent quality, patent quantity, and future stock returns differ across industries? We conduct industry-level regressions and add interaction terms, such as Patent Quality × Industry, with Wald equality tests, rather than comparing significant and insignificant coefficients across industries (Section 8).
+
+**RQ4: Does the relationship between patent quality, patent quantity, and future stock returns differ across industries?**
+
+**H4: The return-predictive ability of patent quantity and patent quality differs across industries.**
+
+
+# Data and Methodology
+This study examines whether corporate innovation creates value for shareholders. More specifically, we investigate whether firms that produce more patents, or more influential patents, earn higher future stock return. To address these questions, we have used data from WRDS US Patents, Compustat, CRSP, and Fama-French factor data. WRDS US Patents provides us the information about firms’ patent quantity and quality. Compustat provides us the information of the financials. CRSP provides us the information of firms' stock market performance. Fama-french data are used to compute excess returns and controls for common systematic risk factors.
+
+
+
+## Data Source
+
+### Patent Data
+The source of patent data comes from the WRDS US Patents. It covers the information from 2011 to 2019. The raw data contains 5 columns: gvkey, grant_year, patent_quantity, total_forward_cites, and avg_forward_cites. Gvkey is the code of companies, each code represents a unique company. Grant_year is the year which a patent is officially granted. Patent_quantity represents the number of patents granted to a firm within the year. Total_forward_cites represents the total number of citations received by the firm's patents from their grant date until 31 December 2019. Avg_forward_cites of a year is simply divided the total_forward_cites by patent_quantity.
+
+### Stock Price and Return Data
+The source of stock price and return data is the CRSP. It was not directly extracted from the raw data. The raw data extracted was the monthly pricing data. It is the closing price of each month from 2010 to 2020 for each company. The code of each security used in this data set is permno. 
+
+The annual return was calculated compounding the 12 monthly returns within a calender year, following the formula:
+
+$$ Annual\ Return = \left[\prod_{t=1}^{12} (1 + ret_t)\right] - 1 $$
+
+### Market Data
+The source of market data is Compustat. We directly extracted market cap (mcap), income before extraordinary items (ib). and total assets(at) from the data set. The code of each company used in this data set is gvkey. We also obtained the four-digit industry code for each company from the data set.
+
+For market cap, we took the natural logarithm of market capitalization as the size effect in our study.
+
+$$ln(Market\ Capitalization) $$
+
+We calculated ROA for each company for each fiscal year as:
+
+$$ ROA = \frac{ib}{at} $$
+
+The graph below shows the distribution of firm size within our selected sample. We took the natural logarithm of market capitalization of each firm to mitigate the severe right-skewness observed in the market capitalization data. Reducing the influence of extreme values. The graph is unimodal and relativly smooth.
+
+```{r}
+firm_year_five_full <- readRDS("data/firm_year_five_full.rds")
+```
+
+```{r}
+p_size <- ggplot(firm_year_five_full, aes(x = size)) +
+  geom_density(fill = "#3498db", alpha = 0.5) +
+  labs(
+    x = "Firm Size (Log of Market Capitalization)",
+    y = "Density",
+    title = "Distribution of Firm Size"
+  ) +
+  theme_bw()
+
+# 图2：ROA 分布
+p_roa <- ggplot(
+  data = firm_year_five_full %>%
+    filter(!is.na(roa)) %>%
+    filter(roa >= quantile(roa, 0.01, na.rm = TRUE),
+           roa <= quantile(roa, 0.99, na.rm = TRUE)),
+  aes(x = roa)
+) +
+  geom_density(fill = "#e74c3c", alpha = 0.5) +
+  labs(
+    x = "ROA (Return on Assets)",
+    y = "Density",
+    title = "Distribution of ROA (1%‑99% range displayed)"
+  ) +
+  theme_bw()
+
+p_size
+
+```
+
+The graph below shows the distribution of ROA data within our selected sample. Since there are some extreme values that may make the graph difficult to interpret, we only include data falling between 1st and 99th percentiles of the data. This adjustment is only for visualization purpose and does not affect the underlying data set. The plot shows that most companies' ROA is just above 0. The distribution of ROA is left-skewed and have a high kurtosis (leptokurtic).
+```{r}
+p_roa
+```
+
+
+### Fama-French Data
+The source of Fama-French Data is the Fama-French factor data. The original extracted data was monthly data. To transform it to yearly data, we compounded monthly returns for each factor within each calendar year.
+It is yearly data is calculated as:
+
+$$ R_{annual}= \prod_{m=1}^{12}(1+R_{monthly,m})-1 $$
+
+For Fama-French Data, we used Market Risk Premium (mktrf), Small minus Big (smb), High minus Low (hml), and risk-free rate (rf). 
+Market risk premium (mktrf) is the additional compensation to investors for bearing the systematic risk of the overall market. It is calculated as the total market return minus the risk-free rate.
+
+$$ mktrf = R_{m} - R_{f} $$
+
+Small minus big (smb) represents the addition compensation to investors for bearing the small-firm risk. It is calculated as the return of the small capitalization portfolio minus the return on large capitalization portfolio.
+
+$$ smb = R_{small} - R_{big} $$
+
+High minus low (hml) represents the additional compensation to investors for bearing the value-related distress risk. It is calculated as the return on high book-to-market portfolios minus the return on low book-to-market portfolios.
+
+$$ hml = R_{high\,B/M} - R_{low\,B/M} $$
+
+```{r,eval=FALSE} 
+pat_meta <-
+  wrds %>%
+  tbl(in_schema("wrdsapps_patents", "uspatents_meta")) %>%
+  mutate(grant_year = date_part('year', grantdate)) %>%
+  filter(grant_year >= 2011, grant_year <= 2019) %>%
+  select(patnum, grantdate, grant_year)
+
+pat_link <-
+  wrds %>%
+  tbl(in_schema("wrdsapps_patents", "uspatents_gvkey_linking")) %>%
+  select(patnum,
+         gvkey = gvkey_numeric,
+         wrds_score)
+
+pat_forward_cite <-
+  wrds %>%
+  tbl(in_schema("wrdsapps_patents", "uspatents_citations")) %>%
+  group_by(cited_patnum) %>%
+  summarise(forward_cites = n(),
+            .groups = "drop") %>%
+  rename(patnum = cited_patnum)
+
+pat_full <-
+  pat_meta %>%
+  inner_join(pat_link, by = "patnum") %>%
+  left_join(pat_forward_cite, by = "patnum") %>%
+  mutate(forward_cites = coalesce(forward_cites, 0))
+
+firm_pat <-
+  pat_full %>%
+  group_by(gvkey, grant_year) %>%
+  summarise(
+    patent_quantity = n_distinct(patnum),
+    total_forward_cites = sum(forward_cites),
+    avg_forward_cites = mean(forward_cites),
+    .groups = "drop"
+  )
+
+firm_pat_data <- firm_pat %>% collect()
+
+saveRDS(
+  firm_pat_data,
+  "data/firm_pat_2011_2019.rds"
+)
+```
+
+```{r}
+
+firm_pat_data <- readRDS("data/firm_pat_2011_2019.rds")
+
+
+```
+
+```{r,eval=FALSE}
+
+comp <-
+  wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  select(gvkey, fyear, datadate, at, revt, ni) %>%
+  filter(fyear >= 2011, fyear <= 2020) %>%
+  collect() %>%
+  mutate(
+    datadate = as.Date(datadate),
+    cal_year = year(datadate)
+  )
+
+```
+
+```{r,eval=FALSE}
+saveRDS(
+  comp,
+  "data/comp.rds"
+)
+```
+
+```{r, eval=FALSE}
+comp <- readRDS("data/comp.rds")
+glimpse(comp)
+```
+
+```{r,eval=FALSE}
+
+ccm_link <-
+  wrds %>%
+  tbl(in_schema("crsp", "ccmxpf_lnkhist")) %>%
+  select(gvkey, lpermno, linkdt, linkenddt) %>%
+  collect() %>%
+  mutate(
+    linkdt    = as.Date(linkdt),
+    linkenddt = if_else(is.na(linkenddt),
+                        ymd("9999-12-31"),
+                        as.Date(linkenddt))
+  )
+```
+
+
+```{r,eval=FALSE}
+saveRDS(
+  ccm_link,
+  "data/ccm_link.rds"
+)
+```
+
+```{r,eval=FALSE}
+ccm <- readRDS("data/ccm_link.rds")
+glimpse(ccm_link)
+```
+
+```{r,eval=FALSE}
+comp_ind <-
+  wrds %>%
+  tbl(in_schema("comp", "funda")) %>%
+  filter(fyear >= 2011, fyear <= 2020) %>%
+  select(gvkey, fyear, sich) %>%
+  collect()
+```
+
+```{r,eval=FALSE}
+saveRDS(
+  comp_ind,
+  "data/comp_ind.rds"
+)
+```
+
+```{r,eval=FALSE}
+comp_ind <- readRDS("data/comp_ind.rds")
+glimpse(comp_ind)
+```
+
+```{r,eval=FALSE}
+crsp_monthly_raw <-
+  wrds %>%
+  tbl(in_schema("crsp", "msf")) %>%
+  filter(date >= "2010-01-01", date <= "2020-12-31") %>%
+  select(permno, date, prc, ret, cfacpr) %>%
+  collect() %>%
+  mutate(
+    cal_year = year(date),
+    cal_month = month(date)
+  )
+```
+
+```{r,eval=FALSE}
+saveRDS(
+  crsp_monthly_raw,
+  "data/crsp_monthly_raw.rds"
+)
+```
+
+```{r,eval=FALSE}
+crsp_monthly_raw <- readRDS("data/crsp_monthly_raw.rds")
+glimpse(crsp_monthly_raw)
+```
+
+```{r,eval=FALSE}
+annual_crsp_monthly <-
+  crsp_monthly_raw %>%
+  group_by(permno, cal_year) %>%
+  arrange(date, .by_group = TRUE) %>%
+  summarise(
+    year_end_prc = last(prc),
+    adj_year_end_prc = last(prc) / last(cfacpr),
+    annual_ret = prod(1 + ret, na.rm = TRUE) - 1,
+    .groups = "drop"
+  )
+```
+
+```{r, eval=FALSE}
+saveRDS(annual_crsp_monthly,
+        file = "data/annual_crsp_monthly.rds")
+
+```
+
+```{r,eval=FALSE}
+annual_crsp_monthly <-
+  readRDS("data/annual_crsp_monthly.rds")
+glimpse(annual_crsp_monthly)
+```
+
+```{r,eval=FALSE}
+ccm_expanded <- ccm_link %>%
+  filter(!is.na(lpermno)) %>%  
+  mutate(
+    start_yr = year(linkdt),
+    end_yr   = year(linkenddt)
+  ) %>%
+  rowwise() %>%
+  mutate(cal_year = list(seq(start_yr, end_yr))) %>%
+  unnest(cal_year) %>%
+  select(gvkey, lpermno, cal_year)
+```
+
+```{r, eval=FALSE}
+saveRDS(ccm_expanded,
+        file = "data/ccm_expanded.rds")
+
+```
+
+```{r}
+ccm_expanded <-
+  readRDS("data/ccm_expanded.rds")
+
+```
+
+
+```{r,eval=FALSE}
+
+crsp_gvkey <- annual_crsp_monthly %>%
+  left_join(
+    ccm_expanded,
+    by = c("permno" = "lpermno", "cal_year")
+  )
+```
+
+```{r, eval=FALSE}
+saveRDS(crsp_gvkey,
+        file = "data/crsp_gvkey.rds")
+
+```
+
+```{r}
+crsp_gvkey <-
+  readRDS("data/crsp_gvkey.rds")
+
+```
+
+
+```{r,eval=FALSE}
+
+final_data <- crsp_gvkey %>%
+  left_join(
+    comp_ind,
+    by = c("gvkey", "cal_year" = "fyear")
+  ) %>%
+  select(gvkey, cal_year, annual_ret, sich) %>%
+  filter(!is.na(gvkey))
+```
+
+```{r, eval=FALSE}
+saveRDS(final_data,
+        file = "data/final_data.rds")
+
+```
+
+```{r}
+final_data <-
+  readRDS("data/final_data.rds")
+
+```
+
+
+```{r,eval=FALSE}
+
+final_clean <- final_data %>%
+  mutate(cal_year = as.integer(cal_year)) %>%
+  distinct(gvkey, cal_year, .keep_all = TRUE)
+
+
+final_clean <- final_clean %>%
+  mutate(gvkey_clean = str_remove(as.character(gvkey), "^0+"))
+
+pat_clean <- firm_pat_data %>%
+  mutate(
+    gvkey_clean = str_remove(as.character(gvkey), "^0+"),
+    grant_year  = as.integer(grant_year)
+  ) %>%
+  select(gvkey_clean, grant_year, patent_quantity, total_forward_cites)
+
+
+merged <- final_clean %>%
+  left_join(pat_clean,
+            by = c("gvkey_clean", "cal_year" = "grant_year")) %>%
+  mutate(
+    patent_quantity     = replace_na(patent_quantity, 0),
+    total_forward_cites = replace_na(total_forward_cites, 0)
+  ) %>%
+  select(gvkey, cal_year, annual_ret, sich,
+         patent_quantity, total_forward_cites) %>%
+  arrange(gvkey, cal_year)
+```
+
+```{r,eval= FALSE}
+saveRDS(final_clean,
+        file = "data/final_clean.rds")
+```
+
+```{r}
+final_clean <- readRDS("data/final_clean.rds")
+```
+
+
+```{r,eval= FALSE}
+saveRDS(merged,
+        file = "data/firm_year_merged.rds")
+```
+
+```{r}
+firm_year_merged <- readRDS("data/firm_year_merged.rds")
+```
+
+
+```{r,eval=FALSE}
+firm_year_merged <- readRDS("data/firm_year_merged.rds")
+
+
+clean <- firm_year_merged %>%
+  drop_na(gvkey, cal_year, annual_ret, sich, patent_quantity, total_forward_cites)
+
+
+clean <- clean %>%
+  arrange(gvkey, cal_year, desc(abs(annual_ret))) %>%
+  distinct(gvkey, cal_year, .keep_all = TRUE)
+
+
+clean <- clean %>%
+  mutate(sic_2 = floor(sich / 100))
+
+
+clean %>% summarise(n = n(), firms = n_distinct(gvkey))
+clean %>% count(cal_year)
+```
+
+```{r,eval=FALSE}
+saveRDS(clean, "data/firm_year_clean.rds")
+```
+
+```{r}
+firm_year_clean <- readRDS("data/firm_year_clean.rds")
+```
+
+```{r}
+clean <- readRDS("data/firm_year_clean.rds")
+```
+
+
+```{r,eval=FALSE}
+firm_year_five <- firm_year_clean %>%
+  filter(sic_2 %in% c(28, 35, 36, 37, 38))
+
+
+firm_year_five %>%
+  count(sic_2, sort = TRUE)
+
+firm_year_five %>%
+  group_by(sic_2) %>%
+  summarise(firms = n_distinct(gvkey), obs = n())
+
+saveRDS(firm_year_five,
+        "data/firm_year_five_industries.rds")
+```
+
+```{r}
+firm_year_five <- readRDS("data/firm_year_five_industries.rds")
+```
+
+
+```{r,eval=FALSE}
+mcap_small <- gvkey_mcap %>%
+  select(gvkey, cal_year, mcap)
+
+firm_year_five_mcap <- firm_year_five %>%
+  left_join(mcap_small, by = c("gvkey", "cal_year"))
+
+```
+
+```{r,eval=FALSE}
+firm_year_five_full <- firm_year_five_mcap %>%
+  left_join(comp_roa,
+            by = c("gvkey" = "gvkey", "cal_year" = "fyear"))
+```
+
+```{r,eval=FALSE}
+firm_year_five_full <- firm_year_five_full %>%
+  mutate(size = log(mcap))
+
+```
+
+
+```{r,eval=FALSE}
+saveRDS(firm_year_five_full, "data/firm_year_five_full.rds")
+```
+
+```{r}
+firm_year_five_full <- readRDS("data/firm_year_five_full.rds")
+```
+
+```{r}
+gvkey_mcap <- readRDS("data/gvkey_mcap_2010_2020.rds")
+```
+
+
+
+## Sample Selection
+
+To match the gvkey and permno in different data set, we expanded the CCM link table. Observations with missing lpermno were dropped, and each covered year becomes an individual row.
+We left-join the annual CRSP return data set with the expanded CCM table on permno and cal_year, and assign gvkey to each stock-year observation. 
+The merged Compustat left-joins the CRSP-CCM data set, obtaining the industry code sich for each company, and removing rows with missing gvkey. Then we drops the repetitive rows and rows containing missing values. 
+Finally, we selected five two-digits SIC industry codes: 28 (Chemicals and Allied Products), 35 (Industrial Machinery and Equipment), 36 (Electronic and Other Electrical Equipment), 37 (Transportation Equipment), and 38 (Instruments and Related Products). These industries exhibit active patenting behaviour.
+
+These five industries are selected because firms in these sectors regularly engage in innovation. This sample restriction indicates our findings cannot apply to low-technology or traditional industries, where innovation is uncommon.
+```{r}
+attrition_table <- tibble(
+  Step = 1:7,
+  Description = c(
+    "Starting patent dataset",
+    "Expand CCM link table to firm-year level",
+    "Merge expanded CCM with annual CRSP return data",
+    "Merge with Compustat to obtain SIC code",
+    "Drop the repetitive rows",
+    "Drop repetitive rows and rows containing NA",
+    "Select 5 industries"
+  ),
+  Dataset = c(
+    "firm_pat_data", "ccm_expanded", "crsp_gvkey",
+    "final_data", "final_clean", "clean", "firm_year_five"
+  ),
+  Observations = c(
+    nrow(firm_pat_data),
+    nrow(ccm_expanded),
+    nrow(crsp_gvkey),
+    nrow(final_data),
+    nrow(final_clean),
+    nrow(clean),
+    nrow(firm_year_five)
+  )
+)
+
+kable(
+  attrition_table,
+  caption = "Data Attrition and Sample Selection Steps",
+  align = "cllr",
+  col.names = c("Step", "Description", "Dataset", "Observations")
+) %>%
+  kable_styling(
+    latex_options = c("hold_position", "striped"),
+    full_width = FALSE,
+    font_size = 10
+  ) %>%
+  column_spec(2, width = "6cm") %>%
+  column_spec(3, width = "3.5cm") %>%
+  row_spec(0, bold = TRUE)
+```
+
+
+
+## Variable Definition
+Patent Quantity: the number of patents granted to a firm in a given year.
+Patent Quality: the number of total forward cites. The citation window is from the granted date to 31 December 2019.
+Future Stock Return: annual stock return in year t+1, given that the patent information is measured at year t.
+Size: natural logarithm of firms' market capitalization. It serves as a firm-level control variable.
+ROA: calculated as income before extraordinary items (ib) divided by total assets (at). It serves as a firm-level control variable.
+MKT: calculated as the total market return minus the risk-free rate. It serves as a market_level control variable.
+SMB: calculated as the return of the small capitalization portfolio minus the return on large capitalization portfolio. It serves as a market_level control variable.
+HML: calculated as the return on high book-to-market portfolios minus the return on low book-to-market portfolios. It serves as a market_level control variable.
+
+
+# Descriptive Statistics
+
+This section presents descriptive statistics based on the final sample constructed in Section 3.2. We will first report the summary statistics for innovation, stock return, and firms' financials included in our study. And compare the information across the five selected industries, including comparisons between firms with and without patent, evaluate correlations among main variables, and assess the distributions of patent counts and citations.
+
+## Summary Statistics 
+The table below summarises our three key statistics, with a total of 14,063 observations.
+
+Annual returns are right-skewed, with an average return is 0.132, but the median is only 0.013. The standard deviation is 0.895, and returns range from -1 up to 35.652. It indicates that there is a small number of observations having extremely high returns.
+
+Patent quantity also shows right skewness. The mean is 34.929, while the median is just 2. Most firms file few or no patents each year. A small group of firms produce the majority of patents, pulling the average patent quantity upward.
+Total forward citations follow the same pattern. The average citation count is 134.311, but the median is zero. It indicates that at least half of the observations have no recorded forward citations, and a substantial higher average value means forward citations are concentrated in a relatively small group of patents.
+
+```{r}
+sum_stats <- firm_year_five %>%
+  select(patent_quantity, total_forward_cites, annual_ret) %>%
+  pivot_longer(everything()) %>%
+  group_by(name) %>%
+  summarise(
+    N = n(),
+    Mean = mean(value, na.rm = TRUE),
+    Median = median(value, na.rm = TRUE),
+    SD = sd(value, na.rm = TRUE),
+    Min = min(value, na.rm = TRUE),
+    Max = max(value, na.rm = TRUE)
+  )
+
+kable(sum_stats,
+      caption = "Summary Statistics",
+      digits = 3,
+      align = "lrrrrrr")
+```
+
+The graph below shows the average log(market capitalization) and average ROA for firms in the selected sample between 2010 and 2020. The average firm size is trending upwards, whereas the average ROA is trending downwards and have a slight recover in 2020.
+
+```{r}
+df <- firm_year_five_full
+
+yearly_avg <- df %>%
+  group_by(cal_year) %>%
+  summarise(
+    avg_size = mean(size, na.rm = TRUE),
+    avg_roa  = mean(roa, na.rm = TRUE)
+  ) %>%
+  pivot_longer(cols = c(avg_size, avg_roa),
+               names_to = "var", values_to = "value") %>%
+  mutate(var = factor(var,
+                      levels = c("avg_size", "avg_roa"),
+                      labels = c("Average Log Market Cap", "Average ROA")))
+
+ggplot(yearly_avg, aes(x = cal_year, y = value)) +
+  geom_line(linewidth = 1.1) +
+  facet_wrap(~var, scales = "free_y", nrow = 2) +
+  labs(x = "Year", y = "") +
+  theme_bw()
+```
+
+
+
+
+## Comparison by Patent Status
+In this comparison, we compare firms with and without patent. The observation shows that there are 1,756 firms with patents, and 2044 firms without patents in the research period. Surprisingly, the no-patent group have a higher average return than the patent group.
+
+```{r}
+patent_compare <- firm_year_five %>%
+  mutate(has_patent = ifelse(patent_quantity > 0, "With patents", "Without patents")) %>%
+  group_by(has_patent) %>%
+  summarise(
+    N_obs = n(),
+    N_firms = n_distinct(gvkey),
+    avg_cites = mean(total_forward_cites, na.rm = TRUE),
+    avg_ann_ret = mean(annual_ret, na.rm = TRUE)
+  )
+
+all_long <- patent_compare %>%
+  pivot_longer(
+    cols = c(avg_cites, avg_ann_ret, N_obs, N_firms),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric = factor(
+      metric,
+      levels = c("avg_cites", "avg_ann_ret", "N_obs", "N_firms"),
+      labels = c(
+        "Average Forward Citations",
+        "Average Annual Return",
+        "Number of Firm-Year Observations",
+        "Number of Unique Firms"
+      )
+    )
+  )
+
+p_all <- ggplot(all_long, aes(x = has_patent, y = value, fill = has_patent)) +
+  geom_col(width = 0.65, color = "black") +
+  facet_wrap(~metric, scales = "free_y", nrow = 2, ncol = 2) +
+  scale_fill_manual(values = c("#4472C4", "#92C5DE")) +
+  labs(
+    x = "Patent Status",
+    y = "Value / Count",
+    fill = "Group",
+    title = "Comparison by Patent Status"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "top",
+    panel.grid.minor = element_blank()
+  )
+
+p_all
+```
+
+
+
+
+
+## Patent Quantity and Quality across selected Industries
+The table below shows the comparison of patent quantity and quality across the five selected industries. 
+Chemicals has the most amount of observations and most number of firms, but having the least average patent quantity and citations.
+Electrical Equipment exhibits the highest average patent quantity and citations across the five industries, and a second large sample size.
+Industrial Machinery and Transportation Equipment have similar average patent quantity, but Industrial Machinery's average citations is a much more higher figure than that of Transportation Equipment.
+Instruments have a large average citation amount, but its average patent quantity is the second lowest across the five industries.
+
+```{r fig.width=6, fig.height=4}
+industry_label <- tibble(
+  sic = c(28, 35, 36, 37, 38),
+  industry_name = c("Chemicals", "Industrial Machinery", "Electrical Equipment",
+                    "Transportation Equipment", "Instruments")
+)
+
+industry_order <- c("Chemicals", "Industrial Machinery", "Electrical Equipment",
+                    "Transportation Equipment", "Instruments")
+
+by_industry <- firm_year_five %>%
+  left_join(industry_label, by = c("sic_2" = "sic")) %>%
+  filter(!is.na(industry_name)) %>%
+  mutate(industry_name = factor(industry_name, levels = industry_order)) %>%
+  group_by(industry_name) %>%
+  summarise(
+    N_obs = n(),
+    N_firms = n_distinct(gvkey),
+    avg_patent_qty = mean(patent_quantity, na.rm = TRUE),
+    avg_cites = mean(total_forward_cites, na.rm = TRUE)
+  )
+
+p1 <- ggplot(by_industry, aes(x = N_obs, y = industry_name)) +
+  geom_col(fill = "#4472C4", width = 0.65, color = "black") +
+  coord_flip() +
+  labs(x = "Number of Firm-Year Observations",
+       y = "Industry",
+       title = "Observations by Industry") +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank())
+
+p2 <- ggplot(by_industry, aes(x = N_firms, y = industry_name)) +
+  geom_col(fill = "#ED7D31", width = 0.65, color = "black") +
+  coord_flip() +
+  labs(x = "Number of Unique Firms",
+       y = "Industry",
+       title = "Unique Firms by Industry") +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank())
+
+p3 <- ggplot(by_industry, aes(x = avg_patent_qty, y = industry_name)) +
+  geom_col(fill = "#70AD47", width = 0.65, color = "black") +
+  coord_flip() +
+  labs(x = "Average Patent Quantity",
+       y = "Industry",
+       title = "Patent Quantity by Industry") +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank())
+
+p4 <- ggplot(by_industry, aes(x = avg_cites, y = industry_name)) +
+  geom_col(fill = "#5B9BD5", width = 0.65, color = "black") +
+  coord_flip() +
+  labs(x = "Average Forward Citations",
+       y = "Industry",
+       title = "Forward Citations by Industry") +
+  theme_bw(base_size = 11) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        panel.grid.minor = element_blank())
+
+(p1 + p2) / (p3 + p4)
+```
+
+
+
+```{r}
+p1 <- by_industry %>%
+  pivot_longer(cols = c(avg_patent_qty, avg_cites),
+               names_to = "measure", values_to = "value") %>%
+  mutate(measure = factor(measure,
+                          labels = c("Average Patent Quantity", "Average Forward Citations"))) %>%
+  ggplot(aes(x = industry_name, y = value, fill = measure)) +
+  geom_col(position = "dodge") +
+  labs(x = "Industry", y = "Average Value",
+       title = "Figure 1: Patent Quantity and Quality by Industry") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+print(p1)
+```
+
+## Correlation Matrix
+The table below shows the correlation between patent quantity, total forward citations, and annual return. Patent quantity and total forward cites have a moderate level of positive correlation (0.446). But the correlation of annual return and the other two variables are almost zero, indicating an extremely weak positive correlation.
+
+```{r}
+corr_table <- firm_year_five %>%
+  select(patent_quantity, total_forward_cites, annual_ret) %>%
+  cor(use = "pairwise.complete.obs") %>%
+  round(3)
+
+kable(
+  corr_table,
+  caption = "Correlation Matrix of Main Variables",
+  align = "lrrr",
+  booktabs = TRUE
+) %>%
+  kable_styling(
+    latex_options = c("hold_position", "striped"),
+    full_width = FALSE,
+    font_size = 11
+  ) %>%
+  row_spec(0, bold = TRUE) %>%
+  column_spec(1, bold = TRUE)
+```
+
+# Preliminary Interpretation
+
+The descriptive statistic in Section 4 shows substantial variation in patent activity across the selected five industries. This indicates that industry characteristics may be associated with firms' innovation performance, and should be controlled in further empirical tests. In addition, the patent and citation data are heavily right-skewed, which the mean value may be affected by extreme values. This data characteristic should also be considered in the construction of regression model.
+
+Technological opportunities vary across to different sectors. Differences in such opportunities across sectors may be a possible explanation for this phenomenon. This phenomenon make industry controls essential to isolate the innovation effect.
+
+The comparison between patenting and non-patenting firms exhibits a higher average annual return for non-patenting firms. However, this difference only reflects unconditional sample feature and cannot be interpreted as causal relationship.
+
+The moderate positive correlation between patent quantity and patent quality means firms with more patents tend to accumulate more forward citations. However, these two factors have nearly no correlation with annual return. But this does not represent there is no relationship between innovation and stock annual return.
+
+```{r}
+all_firms <- readRDS("data/firm_year_merged.rds")
+five <- readRDS("data/firm_year_five_industries.rds")
+cap <- readRDS("data/gvkey_mcap_2010_2020.rds")
+ro <- readRDS("data/gvkey_roa_2010_2020.rds")
+keys <- c("gvkey", "cal_year")
+returns <- all_firms %>%
+  filter(cal_year >= 2012, cal_year <= 2020) %>%
+  mutate(next_return = annual_ret, cal_year = cal_year - 1) %>%
+  select(gvkey, cal_year, next_return)
+cap <- cap %>%
+  filter(mcap > 0) %>%
+  arrange(desc(datadate)) %>%
+  group_by(gvkey, cal_year) %>%
+  slice(1) %>%
+  ungroup() %>%
+  mutate(size = log(mcap)) %>%
+  select(gvkey, cal_year, size, mcap)
+ro <- ro %>%
+  filter(!is.na(roa)) %>%
+  arrange(desc(datadate)) %>%
+  group_by(gvkey, cal_year) %>%
+  slice(1) %>%
+  ungroup() %>%
+  select(gvkey, cal_year, roa)
+financials <- inner_join(cap, ro, by = keys)
+match_data <- function(x) {
+  x %>%
+    filter(cal_year >= 2011, cal_year <= 2019) %>%
+    inner_join(returns, by = keys) %>%
+    inner_join(financials, by = keys)
+}
+with_quality <- function(x) {
+  x %>%
+    filter(patent_quantity > 0, !is.na(total_forward_cites)) %>%
+    mutate(quality = total_forward_cites / patent_quantity)
+}
+broad <- match_data(all_firms)
+joint <- with_quality(broad)
+industry <- with_quality(match_data(five)) %>%
+  mutate(sector = factor(sic_2))
+groups <- levels(industry$sector)
+```
+
+# Regression analysis
+
+```{r firm_regressions, include=FALSE}
+q <- next_return ~ patent_quantity + size + roa + factor(cal_year)
+v <- next_return ~ quality + size + roa + factor(cal_year)
+j <- next_return ~ patent_quantity + quality + size + roa + factor(cal_year)
+models <- list(lm(q, broad), lm(q, joint), lm(v, joint), lm(j, joint))
+
+# Use tidy() to collect the same columns from each regression.
+model_names <- c("Broad quantity", "Matched quantity", "Matched quality", "Joint")
+table3 <- data.frame()
+model_info <- data.frame()
+for (i in 1:4) {
+  m <- models[[i]]
+  d <- joint
+  if (i == 1) d <- broad
+  rows <- tidy(m) %>%
+    filter(term %in% c("patent_quantity", "quality", "size", "roa")) %>%
+    mutate(Model = model_names[i]) %>%
+    select(Model, term, estimate, std.error)
+  table3 <- bind_rows(table3, rows)
+  model_info <- bind_rows(model_info, data.frame(Model = model_names[i],
+    Firms = n_distinct(d$gvkey), N = nrow(d), R_squared = summary(m)$r.squared))
+}
+r2 <- sapply(models, function(m) summary(m)$r.squared)
+effect <- coef(models[[4]])[c("patent_quantity","quality")] *
+  c(sd(joint$patent_quantity), sd(joint$quality))
+effects <- data.frame(Predictor = c("Quantity","Quality"), Return_pp = 100*as.numeric(effect),
+                      Standardized_beta = as.numeric(effect)/sd(joint$next_return),
+                      Incremental_R2 = as.numeric(r2[4]-r2[c(3, 2)]))
+```
+
+Our sample starts with patents recorded in 2011 and ends with patents recorded in 2019. We match each firm's patents to its return one calendar year later. The regressions therefore use returns from 2012 through 2020. Eight of those return years (2012–2019) overlap with the portfolio analysis.
+
+For each firm-year, we take the most recent positive market capitalization and the most recent available ROA from their respective files. We use the ROA values supplied in the data. The file gives an accounting date but does not specify the ROA formula or when the figures became public. We report conventional OLS standard errors. Returns for the same firm may be correlated across years, which limits how precisely we can interpret the estimates.
+
+## RQ1 and H1 — Patent quantity and future stock returns
+
+**RQ1.** Do firms with more patents earn higher future stock returns?
+
+**H1.** Patent quantity is positively associated with future stock returns, after controlling for other firm characteristics.
+
+### Baseline regression
+
+The baseline sample includes firms that recorded no patents as well as firms that patented. We estimate the following regression across firm-years:
+
+$$
+R_{i,t+1}=\alpha+\beta_Q Q_{it}+\gamma_S S_{it}
+              +\gamma_A A_{it}+\lambda_t+\varepsilon_{it}.
+$$
+
+In the equation, $i$ identifies the company and $t$ the year in which its patents were recorded.
+
+- $R_{i,t+1}$ is the company's stock return in the next calendar year, expressed as a decimal.
+- $Q_{it}$ is its patent count in year $t$. A zero contributes a valid observation to this model.
+- $S_{it}=\ln(\mathrm{market\ cap}_{it})$ measures firm size, and $A_{it}$ is the supplied return on assets (ROA).
+- $\lambda_t$ represents year indicators. The intercept and indicators together allow the average return to differ across years.
+- $\varepsilon_{it}$ is the part of the return left unexplained by this model.
+
+Larger firms may have more resources to devote to patenting. We include log market capitalization to account for differences in size and ROA to account for profitability. H1 predicts a positive quantity slope after these controls. All reported p-values are two-sided.
+
+### Sample and interpretation
+
+For a firm's 2015 patents to enter the sample, we need its 2016 return. If that return is missing, we drop the observation even if a 2017 return is available. Of the 63,503 firm-years with a matched return, 43,001 also have the size and ROA data needed for the baseline regression.
+
+A single patent is a small change for many firms. We report the estimated return difference for 100 additional patents in percentage points:
+
+$$
+\Delta R\;\text{(percentage points)}=100\times(100\,\widehat\beta_Q).
+$$
+
+The first factor of 100 converts the decimal return to percentage points. The second gives the change in patent count.
+
+Across 7,275 firms, 100 additional patents are associated with a 0.396 percentage-point higher return the following year. The estimate is positive, as H1 predicts, but its p-value of 0.064 falls above our 5% cutoff. The full-sample regression therefore gives only weak evidence for H1.
+
+**Table 3. Patent quantity, patent quality and next-year returns**
+
+```{r t3}
+knitr::kable(table3, digits = 6)
+knitr::kable(model_info, digits = 6)
+```
+
+All four models include year indicators. The last three use the same firms and years. N counts firm-years.
+
+## RQ2 and H2 — Patent quality versus patent quantity
+
+**RQ2.** Does patent quality predict future stock returns beyond patent quantity, and is it the stronger predictor?
+
+**H2.** Patent quality has incremental predictive power beyond patent quantity and is a stronger predictor of future stock returns.
+
+### Measuring patent quality
+
+For firms with patents, we measure quality by the average number of forward citations per patent:
+
+$$
+P_{it}=\frac{C_{it}}{Q_{it}},\qquad Q_{it}>0,
+$$
+
+Here $C_{it}$ counts the forward citations attributed to the firm's patents from year $t$. A firm with four patents and twelve citations has an average of three citations per patent. A firm with four uncited patents has an average of zero. For a firm with no patents, the ratio is undefined.
+
+### Comparing models on the same observations
+
+Table 3 first reports the broad quantity regression. The three matched specifications below use the same patenting firm-years, so changes in fit are measured on a common sample. We write the size and ROA controls as $X_{it}\gamma=\gamma_S S_{it}+\gamma_A A_{it}$.
+
+$$
+\begin{aligned}
+\text{Quantity only:}\quad R_{i,t+1}&=\alpha+\beta_Q Q_{it}+X_{it}\gamma+\lambda_t+\varepsilon_{it},\\
+\text{Quality only:}\quad R_{i,t+1}&=\alpha+\beta_P P_{it}+X_{it}\gamma+\lambda_t+\varepsilon_{it},\\
+\text{Joint:}\quad R_{i,t+1}&=\alpha+\beta_Q Q_{it}+\beta_P P_{it}+X_{it}\gamma+\lambda_t+\varepsilon_{it}.
+\end{aligned}
+$$
+
+Each equation is estimated separately. To see what citations add beyond patent count, we compare the quantity-only and joint models. To see what count adds beyond citations, we compare the quality-only and joint models.
+
+The joint regression uses 15,517 firm-years from 3,486 companies. At the same patent count, size, ROA and year, one more citation per patent corresponds to an estimated 0.075 percentage points of additional return. The 95% interval ranges from -0.052 to 0.202 percentage points (p = 0.244). Patent count also has a small, imprecise coefficient (p = 0.605). The patent file does not give a citation cutoff. Some citations may have arrived after the patent year, so the quality result alone cannot establish what an investor could have predicted at the time.
+
+### Comparing economic magnitude and incremental fit
+
+The raw coefficients measure different things: one more patent and one more citation per patent. For each predictor $x$, let $s_x$ be its standard deviation and $s_R$ the standard deviation of next-year returns, both measured on the matched sample. We report
+
+$$
+\text{Return change in percentage points}=100\,\widehat\beta_x s_x,
+\qquad
+\text{standardized coefficient}=\widehat\beta_x\frac{s_x}{s_R}.
+$$
+
+The first calculation expresses both estimates in return units. The second expresses both in return standard deviations. To measure how much each variable adds after the other is already included, we calculate
+
+$$
+\Delta R^2_P=R^2_{\mathrm{joint}}-R^2_{\mathrm{quantity}},
+\qquad
+\Delta R^2_Q=R^2_{\mathrm{joint}}-R^2_{\mathrm{quality}}.
+$$
+
+**Table 3 continued. Economic magnitude and incremental fit in the matched sample**
+
+```{r matched_comparison}
+knitr::kable(effects, digits = 6,
+  col.names = c("Predictor","Return change (pp)","Standardized coefficient","Incremental R-squared"))
+```
+
+A positive increase in ordinary in-sample R-squared is expected when a predictor is added. Its size matters. We therefore read the increase alongside the confidence interval for the quality slope. This comparison evaluates fit within the observed sample, it does not measure forecasting performance on new observations.
+
+A one-standard-deviation increase in citations per patent corresponds to 0.745 percentage points of return. The comparable estimate for patent count is 0.322. Quality also adds more to in-sample R-squared (0.000083 compared with 0.000016 for quantity). Both gains are small. The estimates lean toward quality, but the baseline results give us little evidence that it reliably predicts returns beyond patent count.
+
+# RQ3 and H3 - Innovation Mispricing
+
+## Research Question and Hypothesis
+
+In this section, we directly address research question 3 which is related to innovation mispricing. The core research question is: Do high-quality patents predict positive risk-adjusted abnormal returns after patent information becomes publicly available?
+
+To answer this question, we make our third hypothesis:
+
+**H3: Firms with high-quality patents earn positive future risk-adjusted abnormal returns relative to firms with low-quality patents.**
+
+If the market is efficient and can immediately captures the value of innovation quality into stock prices, the return differences between high-quality and low-quality firms should be explained by standard risk factors like market excess return. However, if the market has information asymmetry, which means that the value cannot be immediately captured, it may under react to high quality patent signal. In this case, high-quality patents would predict positive future abnormal returns that cannot be explained by traditional risk models, which means that the it will create a phenomenon consistent with innovation mispricing.
+
+## Portfolio Construction
+
+To test hypothesis 3, our team discuss to use a portfolio sorting approach. At the end of each year, we seperate all sample firms into five quintile portfolios (Q1 to Q5) based on their patent quality. Q1 represents the 20% of firms with the lowest patent quality, while Q5 contains the 20% with the highest. We then match each firm with its future stock return in year t+1, and combine these firm level future returns in portfolio return.
+
+To make sure that our results are not driven by micro-cap stocks only, we report both equal-weighted and value-weighted returns. 
+
+$$
+R_{p,t+1}^{EW} = \frac{1}{N_{p,t}} \sum_{i=1}^{N_{p,t}} R_{i,t+1}
+$$
+The value-weighted return assigns weights based on firm market capitalization at the end of year \(t\):
+
+$$
+R_{p,t+1}^{VW} = \sum_{i=1}^{N_{p,t}} w_{i,t} R_{i,t+1}, \quad \text{where} \quad w_{i,t} = \frac{MarketCap_{i,t}}{\sum_{j=1}^{N_{p,t}} MarketCap_{j,t}}
+$$
+
+Furthermore, we construct a High-minus-Low (HML) portfolio by taking a long position in Q5 and a short position in Q1. The HML return captures the return spread between high-quality and low-quality innovation portfolios:
+
+$$
+R_{HML,t+1} = R_{Q5,t+1} - R_{Q1,t+1}
+$$
+
+## Raw Returns across Quintiles
+
+```{r, echo = FALSE, fig.width=7, fig.height=4.5, out.width="80%",fig.align="center"}
+avg_returns <- portfolio_returns %>%
+  group_by(Q5_Qual) %>%
+  summarise(
+    Avg_EW = mean(EW_Ret, na.rm = TRUE))
+
+
+p <- ggplot(avg_returns, aes(x = factor(Q5_Qual), y = Avg_EW)) +
+  geom_bar(aes(fill = factor(Q5_Qual)), stat = "identity", width = 0.6, color = "black") +
+  scale_fill_brewer(palette = "Blues") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Average Future Returns by Patent Quality Quintile",
+    x = "Patent Quality Quintile (1 = Low, 5 = High)",
+    y = "Average Annual Return (Equal-Weighted)"
+  ) +
+  theme_classic() +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    axis.title = element_text(size = 12, face = "bold")
+  )
+p
+
+```
+
+Figure 2 shows the raw future returns for the five portfolios. We can see that the average return is generally increasing from Q1 to Q5. More importantly, the HML portfolio generates a positive raw return, indicating that high patent quality is associated with higher future stock returns. However, these raw returns could simply explained by being the compensation for bearing higher risk like market, size, or value risk, which necessitates a formal risk-adjusted test.
+
+## Risk-Adjusted Mispricing Test
+
+To determine whether this predictability represents an anomaly consistent with innovation mispricing, we regress the HML portfolio's excess return on the Fama-French three factors,market (MKT), size (SMB), and value (HML). 
+
+Because the portfolio returns are annual, we have to convert the monthly Fama-French factors into annual buy-and-hold factors by compounding the 12 monthly returns within each year
+
+$$
+Factor^{annual}_{t+1} = \prod_{m=1}^{12}(1 + Factor^{monthly}_{t,m}) - 1
+$$
+
+The risk-adjusted model is specified as follows:
+
+$$R_{HML,t+1} - R_{F,t+1} = \alpha + \beta_1 MKT_{t+1} + \beta_2 SMB_{t+1} + \beta_3 HML_{t+1} + \varepsilon_{t+1}$$
+
+
+where:
+
+- $R_{HML,t+1}$ is the return of the High-minus-Low portfolio after sorting firms in year $t$, i.e., the Q5 minus Q1 portfolio return in year $t+1$.
+- $R_{F,t+1}$ is the risk-free rate in year $t+1$.
+- $MKT_{t+1}$, $SMB_{t+1}$, and $HML_{t+1}$ are the Fama-French market, size, and value factors in year $t+1$, respectively.
+- $alpha$ is the intercept, representing the risk-adjusted abnormal return (Alpha). A significantly positive $\alpha$ indicates returns that cannot be explained by common risk factors, consistent with the innovation mispricing hypothesis.
+
+
+```{r, echo=FALSE}
+model_ff3_ew <- lm(
+  HML_EW_Excess ~ Mkt_RF + SMB + HML,
+  data = reg_data
+)
+
+model_ff3_vw <- lm(
+  HML_VW_Excess ~ Mkt_RF + SMB + HML,
+  data = reg_data
+)
+```
+```{r, echo= FALSE}
+modelsummary(
+  model_ff3_ew,
+  vcov = NeweyWest(model_ff3_ew, lag = 1, prewhite = FALSE),
+  stars = c("***" = 0.01, "**" = 0.05, "*" = 0.10),
+  title = "FF3 Regression: Equal-Weighted HML Portfolio Excess Return",
+  coef_map = c(
+    "(Intercept)" = "Constant",
+    "Mkt_RF" = "MKT",
+    "SMB" = "SMB",
+    "HML" = "HML"
+  ),
+  gof_map = "nobs",
+  notes = "Newey-West standard errors are reported in parentheses.",
+  output = "markdown"
+)
+```
+```{r, echo = FALSE}
+modelsummary(
+  model_ff3_vw,
+  vcov = NeweyWest(model_ff3_vw, lag = 1, prewhite = FALSE),
+  stars = c("***" = 0.01, "**" = 0.05, "*" = 0.10),
+  title = "FF3 Regression: Value-Weighted HML Portfolio Excess Return",
+  coef_map = c(
+    "(Intercept)" = "Constant",
+    "Mkt_RF" = "MKT",
+    "SMB" = "SMB",
+    "HML" = "HML"
+  ),
+  gof_map = "nobs",
+  notes = "Newey-West standard errors are reported in parentheses.",
+  output = "markdown"
+)
+```
+Table 4 reports the risk-adjusted regression results.
+
+The results show a divergence between equal-weighted and value-weighted specifications. In the equal-weighted specification, the intercept is statistically insignificant. This shows that after adjusting for the Fama-French three factors, the high-minus-low patent-quality spread cannot earn risk-adjusted abnormal return in the equal-weighted portfolio.
+
+However, in the value-weighted specification, the HML portfolio generates a significant positive Alpha of 6.9% per year (p < 0.05). This indicates that the value-weighted high-quality patent portfolio earns an annual risk-adjusted abnormal return of approximately 6.9% that cannot be fully explained by the market, size, and value factors.
+
+Therefore, H3 is supported. The results are consistent with the innovation mispricing hypothesis, the market appears to under react to the information embedded in high-quality patents, especially among the larger firms that dominates the value-weighted portfolio. It allows investors to earn abnormal returns after the patent information becomes publicly available.
+
+# RQ4 and H4 — Industry heterogeneity
+
+**RQ4.** Does the relationship between patent quality, patent quantity, and future stock returns differ across industries?
+
+**H4.** The return-predictive ability of patent quantity and patent quality differs across industries.
+
+```{r industry_regressions, include=FALSE}
+table5 <- data.frame()
+points <- data.frame()
+for (g in groups) {
+  d <- filter(industry, sector==g)
+  m <- lm(j, d)
+  rows <- tidy(m, conf.int = TRUE) %>%
+    filter(term %in% c("patent_quantity", "quality")) %>%
+    mutate(SIC = g, Firms = n_distinct(d$gvkey), N = nrow(d))
+  table5 <- bind_rows(
+    table5,
+    select(rows, SIC, Firms, N, term, estimate, std.error)
+  )
+  points <- bind_rows(points, filter(rows, term == "quality"))
+}
+
+wald <- function(d) {
+  model <- lm(next_return ~ sector * (patent_quantity + quality) +
+                size + roa + factor(cal_year), data = d)
+  out <- data.frame()
+  for (term in c("patent_quantity", "quality")) {
+    restrictions <- paste0("sector", groups[-1], ":", term, " = 0")
+    test <- as.data.frame(linearHypothesis(model, restrictions))
+    out <- bind_rows(out, data.frame(Predictor = term, df1 = test$Df[2],
+                     df2 = test$Res.Df[2], F = test$F[2], p = test[2,"Pr(>F)"]))
+  }
+  out
+}
+tests <- wald(industry)
+```
+
+### Within-industry regressions
+
+We start by estimating the joint model separately for each of the five two-digit SIC industries:
+
+$$
+R_{i,t+1}=\alpha_g+\beta_{Qg}Q_{it}+\beta_{Pg}P_{it}
+          +\gamma_{Sg}S_{it}+\gamma_{Ag}A_{it}+\lambda_{tg}+\varepsilon_{it}.
+$$
+
+Each industry has its own slopes for quantity, quality, size and ROA, as well as its own year effects. Table 5 reports the patent slopes and sample sizes. Figure 3 plots the quality estimates with their 95% confidence intervals.
+
+The intervals in Figure 3 show how precisely each industry's slope is estimated. To compare slopes across industries directly, we use the pooled test in Panel B.
+
+The five industry samples contain 8,366 patenting firm-years in total. SIC 28 has the largest quality estimate: one additional citation per patent corresponds to a 0.917 percentage-point higher next-year return. SIC 37 has only 568 observations, and its interval covers a wide range of positive and negative values.
+
+**Table 5. Panel A. Separate industry regressions**
+
+```{r t5}
+knitr::kable(table5, digits = 6)
+```
+
+### Testing industry differences directly
+
+We next estimate one pooled model. Let $D_{ig,t}$ equal one if company $i$ belongs to industry $g$ in year $t$. SIC 28 is the reference group. For the other four groups, let $\delta_g$ denote an intercept difference and let $\theta_{Qg}$ and $\theta_{Pg}$ denote slope differences relative to SIC 28:
+
+$$
+\begin{aligned}
+R_{i,t+1}={}&\alpha+\lambda_t+\gamma_S S_{it}+\gamma_A A_{it}
+  +\beta_Q Q_{it}+\beta_P P_{it}\\
+ &+\sum_{g\ne28} D_{ig,t}
+       (\delta_g+\theta_{Qg}Q_{it}+\theta_{Pg}P_{it})+\varepsilon_{it}.
+\end{aligned}
+$$
+
+For SIC 28, the quality slope is $\beta_P$. For SIC 35, for example, it is $\beta_P+\theta_{P,35}$. This pooled model holds the size, ROA and year effects common across industries. Panel A allowed these controls to vary, so Panel B tests the restrictions using the pooled model's own coefficients.
+
+We run one joint test for quality and one for quantity. The quality null is
+
+$$
+H_{0,P}:\quad \theta_{P,35}=\theta_{P,36}=\theta_{P,37}=\theta_{P,38}=0.
+$$
+
+The quantity test imposes the same four zero restrictions on $\theta_Q$. We use the classroom Wald F test for each set of restrictions. Rejection means that at least one industry's slope differs. A claim about a specific pair would require testing that pair directly.
+
+**Panel B. Joint Wald F tests of equal slopes across industries**
+
+```{r test}
+knitr::kable(tests, digits = 4)
+```
+
+The equality test gives p = 0.0179 for quality and p = 0.8742 for quantity. We find evidence that the quality association varies by industry, while the data give little reason to distinguish the five quantity slopes. The evidence for H4 is therefore limited to quality.
+
+```{r figure,fig.width=6.1,fig.height=3,fig.cap="Figure 3. Quality coefficients and conventional 95% confidence intervals from the within-industry regressions."}
+library(ggplot2)
+ggplot(points, aes(SIC, 100*estimate)) + geom_hline(yintercept = 0, linetype = 2) +
+  geom_segment(aes(xend = SIC, y = 100*conf.low, yend = 100*conf.high)) + geom_point() +
+  labs(x = "Two-digit SIC industry", y = "Return difference (percentage points)")
+```
+
+# Robustness of the findings for RQ1, RQ2, RQ3, and RQ4
+
+We check whether the results change when we measure quality differently, leave out extreme observations, or drop one year or one industry leader at a time.
+
+```{r robustness_checks, include=FALSE}
+# Visualization: sample quantiles. Data Cleaning: repeat the same steps with a for loop.
+cutoff <- quantile(joint$patent_quantity, .99)
+top <- unique(joint$gvkey[joint$patent_quantity>cutoff])
+small <- filter(joint, !gvkey %in% top)
+cited <- joint
+cited$quality <- as.numeric(cited$total_forward_cites > 0)
+no_micro <- joint %>%
+  group_by(cal_year) %>%
+  filter(mcap >= quantile(mcap, .10)) %>%
+  ungroup()
+robust <- data.frame()
+trimmed <- filter(joint, roa >= quantile(roa, .01), roa <= quantile(roa, .99))
+samples <- list("Main" = joint,
+                "Any forward citation" = cited, "Exclude microcaps" = no_micro,
+                "Trim ROA tails" = trimmed, "Exclude extreme patent-count firms" = small)
+for (label in names(samples)) {
+  d <- samples[[label]]
+  m <- lm(j, d)
+  rows <- tidy(m) %>%
+    filter(term %in% c("patent_quantity", "quality")) %>%
+    mutate(Check = label, Firms = n_distinct(d$gvkey), N = nrow(d))
+  robust <- bind_rows(
+    robust,
+    select(rows, Check, Firms, N, term, estimate, std.error)
+  )
+}
+leaders <- industry %>%
+  group_by(sector, gvkey) %>%
+  summarise(total = sum(patent_quantity)) %>%
+  arrange(sector, desc(total), gvkey) %>%
+  group_by(sector) %>%
+  slice(1) %>%
+  ungroup()
+sens <- function(label, d) {
+  t <- wald(d)
+  data.frame(Exclusion = label, N = nrow(d), Quantity_p = t$p[1], Quality_p = t$p[2])
+}
+checks <- sens("None", industry)
+for (y in sort(unique(industry$cal_year))) {
+  remaining <- filter(industry, cal_year != y)
+  checks <- bind_rows(checks, sens(paste("Year", y), remaining))
+}
+for (id in unique(leaders$gvkey)) {
+  remaining <- filter(industry, gvkey != id)
+  checks <- bind_rows(checks, sens(paste("Firm", id), remaining))
+}
+remaining <- filter(industry, !(gvkey %in% leaders$gvkey))
+checks <- bind_rows(checks, sens("All five sector leaders", remaining))
+```
+
+**Robustness table. Panel A. Alternative measures and samples**
+
+```{r robust}
+knitr::kable(robust, digits = 6)
+```
+
+The citation indicator asks whether any of a firm's patents received a forward citation. Among patenting firm-years, those with at least one citation earned an estimated 7.61 percentage points more the following year than those with no citations, conditional on the controls (SE 1.64). This result concerns the gap between cited and uncited firm-years. It does not tell us how much return changes with each additional citation.
+
+Removing the smallest tenth of firms by market capitalization within each year barely changes the quality slope (0.000749 versus 0.000754). Removing the top and bottom 1% of ROA observations reduces it to 0.000258. Quantity is particularly sensitive to firms with exceptionally high patent counts: excluding any firm that exceeded the 99th percentile in any sample year raises its estimated slope from 0.000012 to 0.000182 (SE 0.000090).
+
+**Panel B. Industry equality tests under year and firm exclusions**
+
+```{r sens}
+knitr::kable(checks, digits = 4)
+```
+
+The quality slopes still differ across industries after we remove the largest patent contributor in each of the five industries (p = 0.0181). The choice of years matters more. Leaving out 2011, 2014 or 2018 patents brings the p-value above 0.05. The largest change occurs when we leave out 2018 patents and the corresponding 2019 returns (p = 0.3526).
+
+**Panel C. RQ3 under equal and value weighting**
+
+Does the RQ3 result hold when each firm receives the same weight? We compare the FF3 alpha of the highest minus lowest patent-quality quintiles under the two weighting rules. Both regressions use nine annual portfolio returns from 2012 to 2020.
+
+| Portfolio weighting | Annual alpha | Newey-West standard error |
+|:-------------------|-------------:|--------------------------:|
+| Equal-weighted      | 1.2%         | 1.7%                      |
+| Value-weighted      | 7.4%         | 0.8%                      |
+
+With equal weights, the estimated alpha is positive but statistically insignificant. With market capitalization weights, it is positive and significant (p < 0.01). Only the value-weighted result supports H3. These regressions do not directly test whether the two alphas differ.
+
+**Data sources.** WRDS US Patents, Compustat and CRSP.
+
+# Conclusion
+
+## Main Findings 
+The main research question asks whther patent quality or patent quantity better predicts future stock returns, Overall, the results suggests that patent quality has a stronger descriptive relation with future returns than patent quantity.
+However, the evidence is not strong enough to conclude that quality statistically dominates quantity. Patent quantity shows only a weak and imprecise relation with next year return. Citation-based quality is capturing a different dimension of innovation, which is the economic and technological significance of an invention, rather than simply the number of patents produced.  
+
+The sample matches firm level patent information in year t with stock returns in year t+1. We covered patent formation years 2011-2019 and return years 2012-2020. Firm level regressions control for firm size, ROA and year effects. The portfolio analysis divide firms into patent quantity quintiles and constructs a Q5-minus-Q1 high-minus-low portfolio that is evaluated under the Fama-French three-factor-model.
+
+For research question 1, patent quantity shows a positive but statistically weak relation with future stock returns after controlling size, profitability and year effect. The results shows a weak evidence that bigger number of patent alone predict higher future return. This shows that patent count mainly reflect the innovation intensity of a firm, but do not necessarily have the economic significance of the invention. 
+
+For research question 2, patent quality appears to rank ahead of patent quantity in descriptive comparisons based on standardized coefficients and incremental in sample explanatory power. However, the quality coefficient is imprecise and its incremental fit remains small. The evidence does not strongly establish the quality dominates quantity in statistical sense. It suggestes that citation-based quality may carry additional information beyond ratw patent counts. 
+
+For research question 3, the portfolio results is different between the equal weighted and value weighted specification. The equal-weighted high-minus-low patent-quality portfolio does not produce a significant risk-adjusted alpha after controlling for the market, size, and value factors. When compare to the value-weighted portfolio, it generates a significant positive alpha. It indicates that the positive mispricing evidence is mainly concentrated among larger firms that dominate the value-weighted portfolio. Overall, hypothesis 3 receives partial rather than full support.
+
+For RQ4, the relation between innovation and future returns is different across industries. Within-industry estimates differ in magnitude, and the evidence indicates that pooled patent should be interpreted alongside industry-level differences rather than generalized uniformly across sectors.
+
+## Limitation 
+
+There are a number of limitations that we should be aware of. 
+
+First, there is an issue about the alignment of fiscal and calendar information. Firm-level accounting variables like ROA may be reported on a fiscal-year basis, while stock returns and FF3 factors are arranged by calendar year. A timing mismatch could arise from matching ROA to the corresponding calendar-year return for companies with fiscal years ending not in December. Moreover, the exact release dates of the accounts are not recorded in the dataset used, and it cannot be ensured that all control variables were publicly available prior to the start of the return period. Second, the FF3 adjustment may not capture all relevant risk exposures and portfolio returns could be affected by industry concentration. Third, forward citations are only one proxy for patent quality and may not fully reflect the commercial value of an invention. Fourth, the annual portfolio regression has a small number of yearly observations, which limits statistical power. Finally, repeated firm-year observations may bias inference when within-firm dependence is not fully modeled
+
+
+
+## Implications and Future Research
+
+Overall, the results suggest that investors should not rely solely on patent counts as a measure. Information in high quality patents may not be immediately fully incorporated into prices amongst larger firms. The evidence is mixed and should be interpreted with caution. Future research may build on this by using longer sample periods, more innovation-quality measures, alternative risk models, and firm clusters or industry-specific analyzes to better disentangle innovation mispricing from exposure to omitted risk factors.
+
+
+# Acknowledgement 
+
+Working with two close friends on this final-year project has been a rewarding experience. For the past month we've been putting in long hours, redoing our analysis, debugging code, etc. But despite the pressure, the process has felt meaningful and worthwhile.
+
+We would like to thank Prof. Kim for his patience, support and guidance throughout the semester. We have developed the skills to independently process data and complete this report thanks to his feedback during office hours and his dedicated teaching.
+
+We believe that learning R language will be essential in our future career and we hope we can keep learning even after the course has ended. 
+
+
+
+
+
